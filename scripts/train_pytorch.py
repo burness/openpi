@@ -21,6 +21,23 @@ Multi-Node Training:
     --master_addr=<master_ip> --master_port=<port> \
     scripts/train_pytorch.py <config_name> --exp_name=<run_name> --save_interval <interval>
 
+Using FSDP (Fully Sharded Data Parallel):
+	# Add --distributed_strategy=fsdp to use FSDP instead of DDP
+	torchrun --standalone --nnodes=1 --nproc_per_node=<num_gpus> scripts/train_pytorch.py <config_name> --exp_name <run_name> --distributed_strategy=fsdp
+	
+	# Example with 2 GPUs
+	torchrun --standalone --nnodes=1 --nproc_per_node=2 scripts/train_pytorch.py pi0_aloha_sim --exp_name pytorch_fsdp_test --distributed_strategy=fsdp
+
+Using LoRA (Low-Rank Adaptation) for fine-tuning:
+	# Add --use_lora=True to enable LoRA training
+	torchrun --standalone --nnodes=1 --nproc_per_node=<num_gpus> scripts/train_pytorch.py <config_name> --exp_name <run_name> --use_lora=True --lora_rank=<rank> --lora_alpha=<alpha>
+	
+	# Example with LoRA rank 8 and alpha 16
+	torchrun --standalone --nnodes=1 --nproc_per_node=1 scripts/train_pytorch.py pi0_aloha_sim --exp_name pytorch_lora_test --use_lora=True --lora_rank=8 --lora_alpha=16.0
+	
+	# Example with LoRA and FSDP
+	torchrun --standalone --nnodes=1 --nproc_per_node=2 scripts/train_pytorch.py pi0_aloha_sim --exp_name pytorch_lora_fsdp_test --use_lora=True --distributed_strategy=fsdp
+
 """
 
 import dataclasses
@@ -42,6 +59,7 @@ import wandb
 
 import openpi.models.pi0_config
 import openpi.models_pytorch.pi0_pytorch
+import openpi.models_pytorch.lora_pytorch as _lora
 import openpi.shared.normalize as _normalize
 import openpi.training.config as _config
 import openpi.training.data_loader as _data
@@ -408,6 +426,38 @@ def train_loop(config: _config.TrainConfig):
 
     model = openpi.models_pytorch.pi0_pytorch.PI0Pytorch(model_cfg).to(device)
 
+    # Apply LoRA if enabled
+    if getattr(config, 'use_lora', False):
+        logging.info(f"Applying LoRA with rank={config.lora_rank}, alpha={config.lora_alpha}")
+        logging.info(f"Target modules: {config.lora_target_modules}")
+        
+        # Create LoRA config
+        lora_config = _lora.LoRAConfig(
+            rank=config.lora_rank,
+            alpha=config.lora_alpha
+        )
+        
+        # Apply LoRA to the model
+        # First, apply to paligemma language model
+        if hasattr(model.paligemma_with_expert, 'paligemma'):
+            _lora.apply_lora_to_model(
+                model.paligemma_with_expert.paligemma.language_model,
+                lora_config,
+                config.lora_target_modules
+            )
+        
+        # Then apply to gemma expert model
+        if hasattr(model.paligemma_with_expert, 'gemma_expert'):
+            _lora.apply_lora_to_model(
+                model.paligemma_with_expert.gemma_expert.model,
+                lora_config,
+                config.lora_target_modules
+            )
+        
+        # Freeze non-LoRA parameters
+        _lora.freeze_non_lora_parameters(model)
+        logging.info("Froze non-LoRA parameters")
+
     if hasattr(model, "gradient_checkpointing_enable"):
         enable_gradient_checkpointing = True
         model.gradient_checkpointing_enable()
@@ -625,6 +675,15 @@ def train_loop(config: _config.TrainConfig):
 def main():
     init_logging()
     config = _config.cli()
+    
+    # Add LoRA configuration if not present
+    if not hasattr(config, 'use_lora'):
+        # Default values for LoRA
+        config.use_lora = False
+        config.lora_rank = 8
+        config.lora_alpha = 16.0
+        config.lora_target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "down_proj"]
+    
     train_loop(config)
 
 
