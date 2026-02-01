@@ -21,6 +21,13 @@ Multi-Node Training:
     --master_addr=<master_ip> --master_port=<port> \
     scripts/train_pytorch.py <config_name> --exp_name=<run_name> --save_interval <interval>
 
+Using FSDP (Fully Sharded Data Parallel):
+	# Add --distributed_strategy=fsdp to use FSDP instead of DDP
+	torchrun --standalone --nnodes=1 --nproc_per_node=<num_gpus> scripts/train_pytorch.py <config_name> --exp_name <run_name> --distributed_strategy=fsdp
+	
+	# Example with 2 GPUs
+	torchrun --standalone --nnodes=1 --nproc_per_node=2 scripts/train_pytorch.py pi0_aloha_sim --exp_name pytorch_fsdp_test --distributed_strategy=fsdp
+
 """
 
 import dataclasses
@@ -91,14 +98,14 @@ def init_wandb(config: _config.TrainConfig, *, resuming: bool, enabled: bool = T
         (ckpt_dir / "wandb_id.txt").write_text(wandb.run.id)
 
 
-def setup_ddp():
+def setup_distributed():
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
-    use_ddp = world_size > 1
-    if use_ddp and not torch.distributed.is_initialized():
+    use_distributed = world_size > 1
+    if use_distributed and not torch.distributed.is_initialized():
         backend = "nccl" if torch.cuda.is_available() else "gloo"
         torch.distributed.init_process_group(backend=backend, init_method="env://")
 
-        # Set up debugging environment variables for DDP issues
+        # Set up debugging environment variables for distributed issues
         if os.environ.get("TORCH_DISTRIBUTED_DEBUG") is None:
             os.environ["TORCH_DISTRIBUTED_DEBUG"] = "INFO"
 
@@ -106,7 +113,52 @@ def setup_ddp():
     device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
     if torch.cuda.is_available():
         torch.cuda.set_device(device)
-    return use_ddp, local_rank, device
+    return use_distributed, local_rank, device
+
+
+def setup_ddp(model, device):
+    """Wrap model with DDP."""
+    model = torch.nn.parallel.DistributedDataParallel(
+        model,
+        device_ids=[device.index] if device.type == "cuda" else None,
+        find_unused_parameters=True,
+        gradient_as_bucket_view=True,
+        static_graph=torch.distributed.get_world_size() >= 8,
+    )
+    return model
+
+
+def setup_fsdp(model, device):
+    """Wrap model with FSDP."""
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+    from torch.distributed.fsdp import MixedPrecision
+    from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
+    
+    mixed_precision = MixedPrecision(
+        param_dtype=torch.float32,
+        reduce_dtype=torch.float16,
+        buffer_dtype=torch.float32,
+    )
+    
+    auto_wrap_policy = None
+    try:
+        if hasattr(model, "paligemma_with_expert") and hasattr(model.paligemma_with_expert, "transformer"):
+            transformer_layer = model.paligemma_with_expert.transformer.encoder.layers[0].__class__
+            auto_wrap_policy = transformer_auto_wrap_policy({transformer_layer})
+    except Exception as e:
+        print(f"Could not set up auto wrap policy: {e}")
+    
+    model = FSDP(
+        model,
+        auto_wrap_policy=auto_wrap_policy,
+        mixed_precision=mixed_precision,
+        sharding_strategy=FSDP.ShardingStrategy.FULL_SHARD,
+        device_id=device.index if device.type == "cuda" else None,
+        limit_all_gathers=True,
+        use_orig_params=True,
+    )
+    
+    return model
 
 
 def cleanup_ddp():
@@ -129,25 +181,34 @@ def build_datasets(config: _config.TrainConfig):
 
 
 def get_model_state_dict(model):
-    """Get state dict from model, handling DDP wrapper."""
-    return (
-        model.module.state_dict()
-        if isinstance(model, torch.nn.parallel.DistributedDataParallel)
-        else model.state_dict()
-    )
+    """Get state dict from model, handling DDP and FSDP wrappers."""
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+    
+    if isinstance(model, FSDP):
+        return model.state_dict()
+    elif isinstance(model, torch.nn.parallel.DistributedDataParallel):
+        return model.module.state_dict()
+    else:
+        return model.state_dict()
 
 
 def get_model_parameters(model):
-    """Get parameters from model, handling DDP wrapper."""
-    return (
-        model.module.parameters()
-        if isinstance(model, torch.nn.parallel.DistributedDataParallel)
-        else model.parameters()
-    )
+    """Get parameters from model, handling DDP and FSDP wrappers."""
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+    
+    if isinstance(model, FSDP):
+        return model.parameters()
+    elif isinstance(model, torch.nn.parallel.DistributedDataParallel):
+        return model.module.parameters()
+    else:
+        return model.parameters()
 
 
 def save_checkpoint(model, optimizer, global_step, config, is_main, data_config):
     """Save a checkpoint with model state, optimizer state, and metadata."""
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+    from torch.distributed.fsdp.api import FullStateDictConfig, StateDictType
+    
     if not is_main:
         return
 
@@ -162,12 +223,22 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config)
             shutil.rmtree(tmp_ckpt_dir)
         tmp_ckpt_dir.mkdir(parents=True, exist_ok=True)
 
-        # Save model state using safetensors (handle shared tensors)
-        model_to_save = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
-        safetensors.torch.save_model(model_to_save, tmp_ckpt_dir / "model.safetensors")
+        # Save model state
+        if isinstance(model, FSDP):
+            save_policy = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
+            with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, save_policy):
+                model_state = model.state_dict()
+            safetensors.torch.save_model(model_state, tmp_ckpt_dir / "model.safetensors")
+        else:
+            model_to_save = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
+            safetensors.torch.save_model(model_to_save, tmp_ckpt_dir / "model.safetensors")
 
-        # Save optimizer state using PyTorch format
-        torch.save(optimizer.state_dict(), tmp_ckpt_dir / "optimizer.pt")
+        # Save optimizer state
+        if isinstance(model, FSDP):
+            optim_state = FSDP.full_optim_state_dict(model, optimizer)
+            torch.save(optim_state, tmp_ckpt_dir / "optimizer.pt")
+        else:
+            torch.save(optimizer.state_dict(), tmp_ckpt_dir / "optimizer.pt")
 
         # Save training metadata (avoid saving full config to prevent JAX/Flax compatibility issues)
         metadata = {
@@ -181,12 +252,10 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config)
         norm_stats = data_config.norm_stats
         if norm_stats is not None and data_config.asset_id is not None:
             _normalize.save(tmp_ckpt_dir / "assets" / data_config.asset_id, norm_stats)
-
         # Atomically move temp directory to final location
         if final_ckpt_dir.exists():
             shutil.rmtree(final_ckpt_dir)
         tmp_ckpt_dir.rename(final_ckpt_dir)
-
         logging.info(f"Saved checkpoint at step {global_step} -> {final_ckpt_dir}")
 
         # Log checkpoint to wandb
@@ -196,6 +265,9 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config)
 
 def load_checkpoint(model, optimizer, checkpoint_dir, device):
     """Load the latest checkpoint and return the global step."""
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+    from torch.distributed.fsdp.api import FullStateDictConfig, StateDictType
+    
     checkpoint_steps = [
         int(d.name)
         for d in checkpoint_dir.iterdir()
@@ -220,8 +292,14 @@ def load_checkpoint(model, optimizer, checkpoint_dir, device):
         safetensors_path = ckpt_dir / "model.safetensors"
 
         if safetensors_path.exists():
-            model_to_load = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
-            safetensors.torch.load_model(model_to_load, safetensors_path, device=str(device))
+            if isinstance(model, FSDP):
+                load_policy = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
+                with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, load_policy):
+                    model_state = safetensors.torch.load_model(safetensors_path, device=str(device))
+                    model.load_state_dict(model_state)
+            else:
+                model_to_load = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
+                safetensors.torch.load_model(model_to_load, safetensors_path, device=str(device))
             logging.info("Loaded model state from safetensors format")
         else:
             raise FileNotFoundError(f"No model checkpoint found at {ckpt_dir}")
@@ -236,11 +314,15 @@ def load_checkpoint(model, optimizer, checkpoint_dir, device):
 
         if optimizer_path.exists():
             optimizer_state_dict = torch.load(optimizer_path, map_location=device, weights_only=False)
+            if isinstance(model, FSDP):
+                optim_state = FSDP.full_optim_state_dict_to_load(model, optimizer, optimizer_state_dict)
+                optimizer.load_state_dict(optim_state)
+            else:
+                optimizer.load_state_dict(optimizer_state_dict)
             logging.info("Loaded optimizer state from pt format")
         else:
             raise FileNotFoundError(f"No optimizer checkpoint found at {ckpt_dir}")
 
-        optimizer.load_state_dict(optimizer_state_dict)
         del optimizer_state_dict
         torch.cuda.empty_cache()
         gc.collect()
@@ -307,8 +389,11 @@ def log_memory_usage(device, step, phase="unknown"):
 
 
 def train_loop(config: _config.TrainConfig):
-    use_ddp, local_rank, device = setup_ddp()
-    is_main = (not use_ddp) or (dist.get_rank() == 0)
+    if not hasattr(config, "distributed_strategy"):
+        config.distributed_strategy = "ddp"
+    
+    use_distributed, local_rank, device = setup_distributed()
+    is_main = (not use_distributed) or (dist.get_rank() == 0)
     set_seed(config.seed, local_rank)
 
     # Initialize checkpoint directory and wandb
@@ -349,7 +434,7 @@ def train_loop(config: _config.TrainConfig):
     # Build data loader using the unified data loader
     # Calculate effective batch size per GPU for DDP
     # For N GPUs, each GPU should get batch_size/N samples, so total across all GPUs is batch_size
-    world_size = torch.distributed.get_world_size() if use_ddp else 1
+    world_size = torch.distributed.get_world_size() if use_distributed else 1
     effective_batch_size = config.batch_size // world_size
     logging.info(
         f"Using batch size per GPU: {effective_batch_size} (total batch size across {world_size} GPUs: {config.batch_size})"
@@ -429,14 +514,13 @@ def train_loop(config: _config.TrainConfig):
         os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:128,expandable_segments:True"
         logging.info("Enabled memory optimizations for 8+ GPU training")
 
-    if use_ddp:
-        model = torch.nn.parallel.DistributedDataParallel(
-            model,
-            device_ids=[device.index] if device.type == "cuda" else None,
-            find_unused_parameters=True,  # Disable for memory efficiency
-            gradient_as_bucket_view=True,  # Enable for memory efficiency
-            static_graph=world_size >= 8,  # Enable for 8+ GPUs
-        )
+    if use_distributed:
+        if config.distributed_strategy == "fsdp":
+            logging.info("Using FSDP for distributed training")
+            model = setup_fsdp(model, device)
+        else:
+            logging.info("Using DDP for distributed training")
+            model = setup_ddp(model, device)
 
     # Load weights from weight_loader if specified (for fine-tuning)
     if config.pytorch_weight_path is not None:
@@ -484,7 +568,7 @@ def train_loop(config: _config.TrainConfig):
     infos = []  # Collect stats over log interval
     if is_main:
         logging.info(
-            f"Running on: {platform.node()} | world_size={torch.distributed.get_world_size() if use_ddp else 1}"
+            f"Running on: {platform.node()} | world_size={torch.distributed.get_world_size() if use_distributed else 1}"
         )
         logging.info(
             f"Training config: batch_size={config.batch_size}, effective_batch_size={effective_batch_size}, num_train_steps={config.num_train_steps}"
@@ -508,7 +592,7 @@ def train_loop(config: _config.TrainConfig):
 
     while global_step < config.num_train_steps:
         # Set epoch for distributed training
-        if use_ddp and hasattr(loader, "set_epoch"):
+        if use_distributed and hasattr(loader, "set_epoch"):
             loader.set_epoch(global_step // len(loader))
 
         for observation, actions in loader:
